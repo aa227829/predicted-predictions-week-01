@@ -1080,3 +1080,249 @@ class TestBasisWiringV04(unittest.TestCase):
         self.assertAlmostEqual(st["basis_log"][0]["basis"], 0.03)
         self.assertTrue(st["basis_log"][0]["partial"])  # 5 of 10 filled
         self.assertEqual(st["basis_violations"], 1)
+
+
+# ------------------------------------------------------- v1.0 batching
+class TestBatchingV10(unittest.TestCase):
+    """Strategy v1.0 (sec 5.2/5.3/6.3): each leg builds in 5 equal entry
+    batches and closes in 5 equal exit batches; every batch is its own
+    tagged order (mf1.<commit8>.<n>, n strictly increasing); a failed
+    order consumes its tag and is never recycled; a circuit flatten
+    skips exit batching and sells the whole leg in one order."""
+
+    def _v10_cfg(self, **over):
+        cfg = fresh_cfg(entry_batches=5, leg_entry_batch_frac=0.006,
+                        exit_batches=5, exit_batch_gap_min_sec=0,
+                        batch_gap_min_sec=0)
+        cfg.update(over)
+        return cfg
+
+    def _tags(self, st):
+        return [r["tag"] for r in st["orders_today"]]
+
+    def _assert_tags_strictly_increasing(self, st, commit8="abcdef01"):
+        tags = self._tags(st)
+        self.assertEqual(len(tags), len(set(tags)))  # no duplicates
+        for t in tags:
+            self.assertRegex(t, rf"^mf1\.{commit8}\.\d+$")
+        ns = [int(t.rsplit(".", 1)[1]) for t in tags]
+        self.assertEqual(ns, sorted(ns))
+        for a, b in zip(ns, ns[1:]):
+            self.assertGreater(b, a)  # strictly increasing, no reuse
+
+    def test_entry_builds_in_five_batches(self):
+        cfg = self._v10_cfg()
+        st = fresh_state()
+        sym = "DEMO_CUBA_YES.POLYMARKET"
+        _seed_legs(st, [(sym, "2027-07-01T00:00:00Z")])
+        client = bot.PredictedClient("https://api.predicted.gg", "dry", True)
+        for _ in range(5):
+            bot.run_cycle(cfg, st, client, "abcdef01", dry_run=True)
+        self.assertEqual(st["fills_count"], 5)
+        kinds = [o["kind"] for o in st["orders_today"]]
+        self.assertEqual(kinds, ["open-batch1", "open-batch2", "open-batch3",
+                                 "open-batch4", "open-batch5"])
+        # Each batch is 0.6% of equity: qty ~ 600/mid (~1150 at mid 0.52).
+        qtys = [float(o["qty"]) for o in st["orders_today"]]
+        for q in qtys:
+            self.assertGreater(q, 1000)
+            self.assertLess(q, 1300)
+        # Total leg size is unchanged: 5 x 0.6% = 3% of equity.
+        # orders_today stores qty rounded to 2dp; the mirror keeps full
+        # precision, so compare loosely.
+        self.assertAlmostEqual(sum(qtys),
+                               st["positions"][sym]["qty"], places=1)
+        self.assertEqual(st["entry_progress"][sym]["batches_done"], 5)
+        self._assert_tags_strictly_increasing(st)
+        # A 6th cycle adds nothing: the leg is fully built.
+        bot.run_cycle(cfg, st, client, "abcdef01", dry_run=True)
+        self.assertEqual(st["fills_count"], 5)
+
+    def test_entry_gap_blocks_second_batch_until_elapsed(self):
+        cfg = self._v10_cfg(batch_gap_min_sec=1800)
+        st = fresh_state()
+        sym = "DEMO_CUBA_YES.POLYMARKET"
+        _seed_legs(st, [(sym, "2027-07-01T00:00:00Z")])
+        client = bot.PredictedClient("https://api.predicted.gg", "dry", True)
+        bot.run_cycle(cfg, st, client, "abcdef01", dry_run=True)
+        self.assertEqual(st["fills_count"], 1)
+        bot.run_cycle(cfg, st, client, "abcdef01", dry_run=True)
+        self.assertEqual(st["fills_count"], 1)  # gap not elapsed: no batch 2
+        # 1801 s after the last batch, the next batch fires.
+        past = time.time() - 1801
+        st["entry_progress"][sym]["last_batch_ts"] = past
+        st["positions"][sym]["entry_ts"] = past
+        bot.run_cycle(cfg, st, client, "abcdef01", dry_run=True)
+        self.assertEqual(st["fills_count"], 2)
+        self.assertEqual(st["orders_today"][-1]["kind"], "open-batch2")
+
+    def test_unknown_venue_leg_gets_no_entry_batches(self):
+        # A venue leg the bot did not open (no mirror, no entry_progress)
+        # counts as fully built: grandfathered legs (§5.5) get no adds.
+        cfg = self._v10_cfg()
+        st = fresh_state()
+        sym = "DEMO_CUBA_YES.POLYMARKET"
+        pos = {"qty": 1000.0, "entry_mid": None, "entry_ts": None,
+               "side": "long", "theme": "cuba"}
+        self.assertEqual(bot._entry_batches_done(st, sym, pos, cfg), 5)
+        self.assertEqual(bot.entry_batch_frac(cfg), 0.006)
+
+    def _falling_leg(self):
+        cfg = self._v10_cfg()
+        st = fresh_state()
+        sym = "DEMO_CUBA_YES.POLYMARKET"
+        st["picked"] = {"date": bot.utcnow().strftime("%Y-%m-%d"),
+                        "core": [sym], "satellite": []}
+        st["picked_meta"][sym] = {"expiry": "2027-07-01T00:00:00Z",
+                                  "theme": "other", "volume24h": 60000,
+                                  "spread": 0.005, "token": "dry",
+                                  "pool": "core"}
+        now = time.time()
+        rows = ([[now - (72 - i) * 300.0, 0.65] for i in range(60)]
+                + [[now - (12 - i) * 300.0, 0.637] for i in range(12)])
+        st["prices"][sym] = rows
+        st["d_hist"] = {sym: [-0.02, -0.02]}
+        st["positions"][sym] = {"qty": 1000.0, "entry_mid": 0.65,
+                                "entry_ts": time.time() - 3600,
+                                "side": "long", "theme": "other", "batch": 2}
+        return cfg, st, sym
+
+    def test_exit_closes_in_five_batches(self):
+        cfg, st, sym = self._falling_leg()
+        client = bot.PredictedClient("https://api.predicted.gg", "dry", True)
+        for _ in range(5):
+            bot.run_cycle(cfg, st, client, "abcdef01", dry_run=True)
+        self.assertEqual(st["fills_count"], 5)
+        kinds = [o["kind"] for o in st["orders_today"]]
+        self.assertEqual(kinds, ["signal-reversal-exit-batch1",
+                                 "signal-reversal-exit-batch2",
+                                 "signal-reversal-exit-batch3",
+                                 "signal-reversal-exit-batch4",
+                                 "signal-reversal-exit-batch5"])
+        # Equal splits of the 1000-share leg: 200 per batch.
+        self.assertEqual([float(o["qty"]) for o in st["orders_today"]],
+                         [200.0] * 5)
+        self.assertNotIn(sym, st["positions"])
+        self.assertEqual(st.get("exit_progress", {}), {})
+        self._assert_tags_strictly_increasing(st)
+
+    def test_exit_is_locked_in_when_signal_recovers(self):
+        # After batch 1 the signal flips positive: the remaining 4
+        # batches still go out (sec 5.3 lock-in), they are not aborted.
+        cfg, st, sym = self._falling_leg()
+        client = bot.PredictedClient("https://api.predicted.gg", "dry", True)
+        bot.run_cycle(cfg, st, client, "abcdef01", dry_run=True)
+        self.assertEqual(st["fills_count"], 1)
+        self.assertAlmostEqual(st["positions"][sym]["qty"], 800.0)
+        # Rewrite the tail of the price series as a rising climb, so the
+        # next computed d is positive (~+0.026).
+        now = time.time()
+        st["prices"][sym] = (st["prices"][sym][:60]
+                             + [[now - (12 - i) * 300.0, 0.64 + 0.005 * i]
+                                for i in range(12)])
+        bot.run_cycle(cfg, st, client, "abcdef01", dry_run=True)
+        self.assertEqual(st["fills_count"], 2)  # batch 2 fired anyway
+        self.assertAlmostEqual(st["positions"][sym]["qty"], 600.0)
+        self.assertEqual(st["orders_today"][-1]["kind"],
+                         "signal-reversal-exit-batch2")
+        self.assertEqual(len([o for o in st["orders_today"]
+                              if o["side"] == "buy"]), 0)  # no re-open
+
+    def test_exit_batch_gap_blocks_next_batch(self):
+        import io
+        cfg = self._v10_cfg(exit_batch_gap_min_sec=1800)
+        st = fresh_state()
+        sym = "DEMO_CUBA_YES.POLYMARKET"
+        st["prices"][sym] = [[time.time(), 0.65]]
+        st["positions"][sym] = {"qty": 1000.0, "entry_mid": 0.65,
+                                "entry_ts": time.time() - 3600,
+                                "side": "long", "theme": "other", "batch": 2}
+        client = bot.PredictedClient("https://api.predicted.gg", "dry", True)
+        summary = {"actions": [], "orders": 0, "skipped": []}
+        placed, finished = bot._close_leg_batched(
+            cfg, st, client, "abcdef01", sym, dict(st["positions"][sym]),
+            100000.0, "signal-reversal", True, summary)
+        self.assertEqual((placed, finished), (1, False))
+        # Immediate retry: gap not elapsed, no order, no progress consumed.
+        placed, finished = bot._close_leg_batched(
+            cfg, st, client, "abcdef01", sym, dict(st["positions"][sym]),
+            100000.0, "signal-reversal", True, summary)
+        self.assertEqual((placed, finished), (0, False))
+        self.assertEqual(st["fills_count"], 1)
+        # After the gap, batches 2-5 run to completion.
+        for i in range(4):
+            st["exit_progress"][sym]["last_batch_ts"] = time.time() - 1801
+            placed, finished = bot._close_leg_batched(
+                cfg, st, client, "abcdef01", sym, dict(st["positions"][sym]),
+                100000.0, "signal-reversal", True, summary)
+            self.assertEqual(placed, 1)
+            self.assertEqual(finished, i == 3)
+        self.assertNotIn(sym, st["positions"])
+        self.assertEqual(st["fills_count"], 5)
+
+    def test_rejected_order_consumes_tag_no_reuse(self):
+        import io
+        import urllib.error
+        from unittest import mock
+        st = fresh_state()
+        live_client = bot.PredictedClient("https://api.predicted.gg",
+                                          "test-key", False)
+        err = urllib.error.HTTPError("https://api.predicted.gg/v1/orders",
+                                     400, "bad order", {},
+                                     io.BytesIO(b'{"error":"bad"}'))
+        with mock.patch.object(bot, "urlopen", side_effect=err):
+            with self.assertRaises(RuntimeError):
+                bot.place_order(live_client, st, "abcdef01",
+                                symbol="DEMO_CUBA_YES.POLYMARKET",
+                                side="buy", qty=10.0, limit_price=0.505,
+                                kind="open-batch1", dry_run=False,
+                                ref_mid=0.50, spread=0.005)
+        rejected_n = int(st["orders_today"][0]["tag"].rsplit(".", 1)[1])
+        self.assertTrue(st["orders_today"][0]["status"].startswith("rejected"))
+        self.assertEqual(st["fills_count"], 0)  # rejected: no fill counted
+        # The retry is a NEW tag (n+1), never the rejected one.
+        dry_client = bot.PredictedClient("https://api.predicted.gg", "dry", True)
+        bot.place_order(dry_client, st, "abcdef01",
+                        symbol="DEMO_CUBA_YES.POLYMARKET",
+                        side="buy", qty=10.0, limit_price=0.505,
+                        kind="open-batch1", dry_run=True,
+                        ref_mid=0.50, spread=0.005)
+        retry_n = int(st["orders_today"][1]["tag"].rsplit(".", 1)[1])
+        self.assertEqual(retry_n, rejected_n + 1)
+        self._assert_tags_strictly_increasing(st)
+
+    def test_circuit_flatten_skips_exit_batching(self):
+        import datetime as _dt
+        from unittest import mock
+        cfg, st, sym = self._falling_leg()
+        st["exit_progress"][sym] = {"batches_done": 2, "total_batches": 5,
+                                    "last_batch_ts": time.time(),
+                                    "started_ts": time.time() - 3600,
+                                    "kind": "signal-reversal"}
+        st["day_start_date"] = bot.utcnow().strftime("%Y-%m-%d")
+        st["day_start_equity"] = 100000.0
+        positions = {sym: dict(st["positions"][sym])}
+        client = bot.PredictedClient("https://api.predicted.gg", "dry", True)
+        fake_now = _dt.datetime(2026, 12, 27, 12, 0, tzinfo=_dt.timezone.utc)
+        with mock.patch.object(bot, "utcnow", return_value=fake_now):
+            with mock.patch.object(bot, "equity_and_positions",
+                                   return_value=(97900.0, positions)):
+                bot.run_cycle(cfg, st, client, "abcdef01", dry_run=True)
+        # One full close (kind "circuit", whole 1000 shares), not a batch.
+        self.assertEqual(st["fills_count"], 1)
+        self.assertEqual([o["kind"] for o in st["orders_today"]], ["circuit"])
+        self.assertAlmostEqual(float(st["orders_today"][0]["qty"]), 1000.0)
+        self.assertNotIn(sym, st["positions"])
+        self.assertEqual(st.get("exit_progress", {}), {})  # superseded
+
+    def test_check_config_accepts_v10_rejects_inconsistent_batches(self):
+        repo = Path(__file__).resolve().parent.parent
+        self.assertEqual(bot.check_config(self._v10_cfg(), repo), [])
+        bad = self._v10_cfg(leg_entry_batch_frac=0.007)  # 5 x 0.007 != 0.03
+        problems = bot.check_config(bad, repo)
+        self.assertTrue(any("leg_entry_batch_frac" in p for p in problems),
+                        problems)
+        bad2 = self._v10_cfg(exit_batches=11)
+        self.assertTrue(bot.check_config(bad2, repo))
+        # Legacy config (no batching keys) still validates as before.
+        self.assertEqual(bot.check_config(fresh_cfg(), repo), [])

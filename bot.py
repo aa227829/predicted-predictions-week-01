@@ -22,6 +22,19 @@ Every order -- strategy, top-up, circuit-breaker, probe, manual -- goes
 through the single place_order() function below, which stamps
 client_order_id = mf1.<commit8>.<n> with n persisted in state.json.
 
+Batching (strategy v1.0, section 5.2/5.3/6.3): each leg is built in
+entry_batches (default 2, live v1.0: 5) equal batches of
+leg_entry_batch_frac of equity (default leg_target/entry_batches), at
+least batch_gap_min_sec apart, each batch re-checking the entry signal;
+and each full exit is split into exit_batches (default 1, live v1.0: 5)
+equal batches of the remaining qty, at least exit_batch_gap_min_sec
+apart, locked in once the exit starts. A circuit-breaker flatten
+(-2% day) and a deadline-critical close skip the exit batching and
+sell the whole leg in one order. Entry/exit progress lives in
+state.json ("entry_progress"/"exit_progress") so a restart never
+re-buys or double-sells a batch. Total size and total fees are
+unchanged by batching (fees are charged on notional, not per order).
+
 Safety: this module never prints or reads an API key from a file in the
 repo. The key comes from the environment (CT_API_KEY) at run time only.
 Dry-run mode (--dry-run) simulates orders in memory and sends no POST to
@@ -121,6 +134,8 @@ def default_state() -> dict:
         "topup_done": 0,
         "topup_done_2": 0,
         "topup_last_ts": None,
+        "entry_progress": {},  # sym -> {batches_done, last_batch_ts, target_batches} (sec 5.2, v1.0)
+        "exit_progress": {},  # sym -> {batches_done, total_batches, last_batch_ts, started_ts, kind} (sec 5.3, v1.0)
         "wind_down_done": {"half": False, "final": False, "satellite": False},
         "orders_today": [],    # {tag, commit8, symbol, side, qty, ts, status}
         "last_cycle_ts": None,
@@ -715,11 +730,18 @@ def equity_and_positions(client, dry_run: bool, state: dict):
         raise RuntimeError("account equity unavailable or non-positive")
     pos = {}
     for item in client.positions().get("items", []):
+        # v1.0: no "batch" key on a venue leg. A venue position carries
+        # no batch field, so an unknown venue leg is treated as FULLY
+        # BUILT (see _entry_batches_done): the bot never adds batches
+        # to a leg it did not open itself in this state file. Legs the
+        # bot opened are tracked in state["entry_progress"] instead,
+        # which is what lets live continuation batches fire at all
+        # (the old hard-coded batch=2 blocked every continuation).
+        # Grandfathered legs (§5.5) therefore get no entry batches.
         pos[str(item["symbol"])] = {"qty": float(item.get("qty") or 0),
                                      "entry_mid": float(item.get("avg_price") or 0) or None,
                                      "entry_ts": None, "side": "long",
-                                     "theme": state.get("picked_meta", {}).get(str(item["symbol"]), {}).get("theme", "other"),
-                                     "batch": 2}
+                                     "theme": state.get("picked_meta", {}).get(str(item["symbol"]), {}).get("theme", "other")}
     return equity, pos
 
 
@@ -815,6 +837,10 @@ def run_cycle(cfg: dict, state: dict, client: PredictedClient, commit8: str,
         for sym, pos in list(positions.items()):
             if pos["qty"] > 0:
                 _close_leg(cfg, state, client, commit8, sym, pos, equity, 1.0, "circuit", dry_run, summary, save_fn)
+                # v1.0: a circuit flatten bypasses exit batching (sec 5.3):
+                # the whole leg goes in ONE order. Any batched exit in
+                # progress for this leg is superseded, not resumed.
+                state.get("exit_progress", {}).pop(sym, None)
         state["wind_down_done"]["final"] = True
         if save_fn:
             save_fn()
@@ -976,13 +1002,31 @@ def run_cycle(cfg: dict, state: dict, client: PredictedClient, commit8: str,
         if qty > 0:
             # exits first: stop, take-half, stale, signal reversal, extreme halve
             entry = float(pos.get("entry_mid") or mid)
+            # v1.0: a batched exit already in progress owns this leg for
+            # the rest of its batches (locked in, sec 5.3): place the
+            # next batch when the gap has elapsed, otherwise wait. No
+            # other exit, halve or entry action runs for this leg while
+            # its exit is unfinished -- not even if the signal that
+            # started the exit has since recovered.
+            prog = (state.get("exit_progress") or {}).get(sym)
+            if prog is not None:
+                placed, finished = _close_leg_batched(
+                    cfg, state, client, commit8, sym, pos, equity,
+                    str(prog.get("kind") or "signal-reversal"),
+                    dry_run, summary, save_fn)
+                orders_this_cycle += placed
+                if finished:
+                    _record_trade_result(state, mid, entry,
+                                         "loss" if mid < entry else "win")
+                continue
             if band == "halve":
                 orders_this_cycle += _attempt_halve(cfg, state, client, commit8, sym, pos, equity, "extreme-price-halve", dry_run, summary, save_fn)
                 continue
             if mid <= entry * (1 - cfg["price_stop_frac"]):
-                _close_leg(cfg, state, client, commit8, sym, pos, equity, 1.0, "price-stop-8pct", dry_run, summary, save_fn)
-                orders_this_cycle += 1
-                _record_trade_result(state, mid, entry, "loss")
+                placed, finished = _close_leg_batched(cfg, state, client, commit8, sym, pos, equity, "price-stop-8pct", dry_run, summary, save_fn)
+                orders_this_cycle += placed
+                if finished:
+                    _record_trade_result(state, mid, entry, "loss")
                 continue
             if mid >= entry * (1 + cfg["take_half_profit_frac"]) and not pos.get("took_half") and not signal_void:
                 _close_leg(cfg, state, client, commit8, sym, pos, equity, 0.5, "take-half-15pct", dry_run, summary, save_fn)
@@ -990,27 +1034,35 @@ def run_cycle(cfg: dict, state: dict, client: PredictedClient, commit8: str,
                 orders_this_cycle += 1
                 continue
             if _is_stale(state, sym, cfg, mid) and not signal_void:
-                _close_leg(cfg, state, client, commit8, sym, pos, equity, 1.0, "stale-36h", dry_run, summary, save_fn)
-                orders_this_cycle += 1
-                _record_trade_result(state, mid, entry, "flat")
+                placed, finished = _close_leg_batched(cfg, state, client, commit8, sym, pos, equity, "stale-36h", dry_run, summary, save_fn)
+                orders_this_cycle += placed
+                if finished:
+                    _record_trade_result(state, mid, entry, "flat")
                 continue
             if d is not None and not signal_void and confirm_count(d_hist, cfg["signal_threshold"], -1) >= cfg["signal_confirm_readings"]:
-                _close_leg(cfg, state, client, commit8, sym, pos, equity, 1.0, "signal-reversal", dry_run, summary, save_fn)
-                orders_this_cycle += 1
-                _record_trade_result(state, mid, entry, "loss" if mid < entry else "win")
+                placed, finished = _close_leg_batched(cfg, state, client, commit8, sym, pos, equity, "signal-reversal", dry_run, summary, save_fn)
+                orders_this_cycle += placed
+                if finished:
+                    _record_trade_result(state, mid, entry, "loss" if mid < entry else "win")
                 continue
             # satellite time stop: out >= 6h before expiry
             meta = state.get("picked_meta", {}).get(sym, {})
             if meta.get("pool") == "satellite" and meta.get("expiry"):
                 if parse_ts(meta["expiry"]) - now <= timedelta(hours=cfg["satellite_exit_before_expiry_hours"]):
-                    _close_leg(cfg, state, client, commit8, sym, pos, equity, 1.0, "satellite-time-stop", dry_run, summary, save_fn)
-                    orders_this_cycle += 1
+                    placed, finished = _close_leg_batched(cfg, state, client, commit8, sym, pos, equity, "satellite-time-stop", dry_run, summary, save_fn)
+                    orders_this_cycle += placed
                     continue
-            # second batch: only if signal still holds and >= 30 min since batch 1
-            if pos.get("batch", 2) == 1 and d is not None and not signal_void and d > cfg["signal_threshold"]:
-                first_ts = pos.get("entry_ts") or 0
-                if time.time() - first_ts >= cfg["batch_gap_min_sec"] and band == "ok" and not halted and breaker == "ok":
-                    if _open_leg(cfg, state, client, commit8, sym, mid, equity, 1, dry_run, summary, positions, save_fn):
+            # continuation batches: only while the leg is still being
+            # built (batches_done < entry_batches), the signal still
+            # holds, and >= batch_gap_min_sec since the last batch.
+            # v1.0: entry_batches is 5 in live config (was 2); a venue
+            # leg the bot did not open counts as fully built
+            # (_entry_batches_done), so grandfathered legs get no adds.
+            done = _entry_batches_done(state, sym, pos, cfg)
+            if done < entry_batches(cfg) and d is not None and not signal_void and d > cfg["signal_threshold"]:
+                last_ts = _entry_last_batch_ts(state, sym, pos)
+                if time.time() - last_ts >= cfg["batch_gap_min_sec"] and band == "ok" and not halted and breaker == "ok":
+                    if _open_leg(cfg, state, client, commit8, sym, mid, equity, done + 1, dry_run, summary, positions, save_fn):
                         orders_this_cycle += 1
             continue
 
@@ -1062,10 +1114,162 @@ def run_cycle(cfg: dict, state: dict, client: PredictedClient, commit8: str,
     return summary
 
 
+# ------------------------------------------------------------- batching (v1.0)
+def entry_batches(cfg: dict) -> int:
+    """How many equal batches build one leg (sec 5.2). Default 2 keeps
+    the pre-v1.0 behaviour (repo config.json has no such key)."""
+    try:
+        return max(1, int(cfg.get("entry_batches", 2)))
+    except (TypeError, ValueError):
+        return 2
+
+
+def entry_batch_frac(cfg: dict) -> float:
+    """One entry batch as a fraction of equity. Explicit
+    leg_entry_batch_frac wins; otherwise leg_target/entry_batches;
+    otherwise the legacy leg_batch_frac."""
+    explicit = cfg.get("leg_entry_batch_frac")
+    if explicit is not None:
+        return float(explicit)
+    target = float(cfg.get("leg_target_frac", 0.03))
+    return target / entry_batches(cfg)
+
+
+def exit_batches(cfg: dict) -> int:
+    """How many equal batches close one leg on a full exit (sec 5.3).
+    Default 1 keeps the pre-v1.0 behaviour (single full close)."""
+    try:
+        return max(1, int(cfg.get("exit_batches", 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def exit_batch_gap_sec(cfg: dict) -> int:
+    """Minimum seconds between two exit batches of the same leg."""
+    try:
+        return max(0, int(cfg.get("exit_batch_gap_min_sec",
+                                  cfg.get("batch_gap_min_sec", 1800))))
+    except (TypeError, ValueError):
+        return 1800
+
+
+def _entry_batches_done(state: dict, sym: str, pos: dict, cfg: dict) -> int:
+    """Batches already built for this leg. The state mirror's batch
+    wins (dry-run / simulated legs); otherwise the entry_progress
+    record (live legs the bot opened -- the venue position carries no
+    batch field); an unknown venue leg counts as fully built, so the
+    bot never adds to a leg it did not open (grandfathered legs,
+    sec 5.5, and any leg opened before this state file existed)."""
+    n = entry_batches(cfg)
+    mirror = (state.get("positions") or {}).get(sym)
+    if mirror is not None and mirror.get("batch") is not None:
+        try:
+            return int(mirror["batch"])
+        except (TypeError, ValueError):
+            return n
+    prog = (state.get("entry_progress") or {}).get(sym)
+    if prog is not None:
+        try:
+            return int(prog.get("batches_done", n))
+        except (TypeError, ValueError):
+            return n
+    return n
+
+
+def _entry_last_batch_ts(state: dict, sym: str, pos: dict) -> float:
+    """Epoch of the last entry batch placed for this leg (gap check)."""
+    mirror = (state.get("positions") or {}).get(sym)
+    if mirror is not None and mirror.get("entry_ts"):
+        return float(mirror["entry_ts"])
+    prog = (state.get("entry_progress") or {}).get(sym)
+    if prog is not None and prog.get("last_batch_ts"):
+        return float(prog["last_batch_ts"])
+    return float(pos.get("entry_ts") or 0)
+
+
+def _close_leg_batched(cfg, state, client, commit8, sym, pos, equity, kind,
+                       dry_run, summary, save_fn=None,
+                       order_type: str = "limit"):
+    """Sell one exit batch of a leg (sec 5.3, v1.0). Returns
+    (orders_placed, exit_finished): orders_placed is 0 or 1 this call,
+    exit_finished is True only when the LAST batch order went out.
+
+    Rules: the first call starts state["exit_progress"][sym] (kind,
+    total, started_ts); later calls keep selling remaining_qty /
+    remaining_batches until the leg is gone, at least
+    exit_batch_gap_min_sec after the previous batch -- the exit is
+    LOCKED IN once started, later signal recovery does not abort the
+    remaining batches (that is what makes the tag count in sec 6.3
+    predictable; the cost is up to ~2h of residual exposure, sec 6.3).
+    A batch that fails (rejected / unfilled) consumes no progress and
+    is retried next cycle. Deadline collapse: if the leg's expiry is
+    sooner than the remaining batches would take (span + 10 min), the
+    rest is sold in ONE full order instead of batched -- a settlement
+    cliff beats tag counting. Callers that must bypass batching
+    entirely (circuit flatten, wind-down) call _close_leg directly.
+    With exit_batches == 1 this is exactly the old single full close
+    (same kind string, so old tests and the run_live gate are unaffected).
+    """
+    total = exit_batches(cfg)
+    if total <= 1:
+        ok = _close_leg(cfg, state, client, commit8, sym, pos, equity, 1.0,
+                        kind, dry_run, summary, save_fn,
+                        order_type=order_type)
+        return (1 if ok else 0), bool(ok)
+    now_ts = time.time()
+    prog = (state.setdefault("exit_progress", {})).get(sym)
+    if prog is None:
+        prog = {"batches_done": 0, "total_batches": total,
+                "last_batch_ts": 0, "started_ts": now_ts, "kind": kind}
+        state["exit_progress"][sym] = prog
+    done = int(prog.get("batches_done", 0))
+    if done >= total:
+        state["exit_progress"].pop(sym, None)
+        return 0, True
+    if done > 0 and now_ts - float(prog.get("last_batch_ts") or 0) < exit_batch_gap_sec(cfg):
+        return 0, False
+    # Deadline collapse (sec 5.3): satellite legs must be out before
+    # expiry; if the remaining batches no longer fit, sell the rest now.
+    meta = (state.get("picked_meta") or {}).get(sym, {})
+    expiry = meta.get("expiry")
+    if expiry:
+        try:
+            seconds_left = (parse_ts(expiry) - utcnow()).total_seconds()
+            span_left = (total - done - 1) * exit_batch_gap_sec(cfg)
+            if seconds_left < span_left + 600:
+                log(f"EXIT {sym}: expiry in {seconds_left:.0f}s, remaining "
+                    f"batches need ~{span_left}s; collapsing to one full close")
+                ok = _close_leg(cfg, state, client, commit8, sym, pos, equity,
+                                1.0, kind, dry_run, summary, save_fn,
+                                order_type=order_type)
+                if ok:
+                    state["exit_progress"].pop(sym, None)
+                return (1 if ok else 0), bool(ok)
+        except Exception:
+            pass
+    qty_held = float(pos.get("qty") or 0)
+    if qty_held <= 0:
+        state["exit_progress"].pop(sym, None)
+        return 0, True
+    frac = 1.0 / (total - done)
+    batch_kind = f"{kind}-exit-batch{done + 1}"
+    ok = _close_leg(cfg, state, client, commit8, sym, pos, equity, frac,
+                    batch_kind, dry_run, summary, save_fn,
+                    order_type=order_type)
+    if not ok:
+        return 0, False
+    prog["batches_done"] = done + 1
+    prog["last_batch_ts"] = now_ts
+    if done + 1 >= total:
+        state["exit_progress"].pop(sym, None)
+        return 1, True
+    return 1, False
+
+
 # ------------------------------------------------------------- order helpers
 def _open_leg(cfg, state, client, commit8, sym, mid, equity, batch, dry_run, summary, positions, save_fn=None):
-    """Buy one batch (1.5% of equity). Returns True if an order went out."""
-    qty = cfg["leg_batch_frac"] * equity / mid if mid > 0 else 0.0
+    """Buy one batch (entry_batch_frac of equity). Returns True if an order went out."""
+    qty = entry_batch_frac(cfg) * equity / mid if mid > 0 else 0.0
     if qty <= 0 or qty * mid > cfg["max_order_frac"] * equity:
         return False
     limit = mid + cfg["limit_offset"]
@@ -1079,6 +1283,16 @@ def _open_leg(cfg, state, client, commit8, sym, mid, equity, batch, dry_run, sum
                           basis_halt_hours=cfg.get("basis_halt_hours", 12))
     except RuntimeError:
         return False
+    # The order is OUT (accepted, or simulated-filled in dry-run):
+    # record the batch in entry_progress BEFORE looking at filled_qty.
+    # Live fills land ~0.5 s after the POST, so filled_qty is 0 on the
+    # response even for a good order -- progress must count the placed
+    # batch, not the filled one, or live continuation batches could
+    # never fire (v1.0, sec 5.2). A rejected order raises above and
+    # records nothing, so its tag is consumed but the batch is not.
+    state.setdefault("entry_progress", {})[sym] = {
+        "batches_done": batch, "last_batch_ts": time.time(),
+        "target_batches": entry_batches(cfg)}
     filled = res.get("filled_qty", 0) or 0
     if filled <= 0:
         return False
@@ -1130,6 +1344,10 @@ def _close_leg(cfg, state, client, commit8, sym, pos, equity, frac, kind, dry_ru
     remaining = max(0.0, qty_held - float(filled))
     if remaining <= 0.005:
         state["positions"].pop(sym, None)
+        # Leg fully closed: its batching progress is done, never reused
+        # for a later re-open (a fresh open starts new progress).
+        state.get("entry_progress", {}).pop(sym, None)
+        state.get("exit_progress", {}).pop(sym, None)
     else:
         state["positions"][sym]["qty"] = remaining
     summary["actions"].append(f"close {sym} {kind} qty={filled:.2f} @ {limit:.3f}")
@@ -1464,6 +1682,33 @@ def check_config(cfg: dict, repo_dir: Path) -> list:
         problems.append("fast_window must be < slow_window")
     if cfg.get("leg_batch_frac", 0) * 2 != cfg.get("leg_target_frac", 0):
         problems.append("2 x leg_batch_frac must equal leg_target_frac")
+    # v1.0 batching keys (optional: absent = pre-v1.0 defaults 2 / 1).
+    # When present they must be consistent with leg_target_frac, so a
+    # mis-typed batch size can never silently change leg size.
+    if cfg.get("entry_batches") is not None:
+        try:
+            n = int(cfg["entry_batches"])
+            if not (1 <= n <= 10):
+                problems.append(f"entry_batches={cfg['entry_batches']!r} out of [1, 10]")
+            elif cfg.get("leg_entry_batch_frac") is not None:
+                if abs(n * float(cfg["leg_entry_batch_frac"]) - float(cfg.get("leg_target_frac", 0))) > 1e-9:
+                    problems.append(f"entry_batches x leg_entry_batch_frac ({n} x {cfg['leg_entry_batch_frac']}) "
+                                    f"must equal leg_target_frac ({cfg.get('leg_target_frac')})")
+        except (TypeError, ValueError):
+            problems.append(f"entry_batches={cfg.get('entry_batches')!r} is not an integer")
+    if cfg.get("exit_batches") is not None:
+        try:
+            n = int(cfg["exit_batches"])
+            if not (1 <= n <= 10):
+                problems.append(f"exit_batches={cfg['exit_batches']!r} out of [1, 10]")
+        except (TypeError, ValueError):
+            problems.append(f"exit_batches={cfg.get('exit_batches')!r} is not an integer")
+    if cfg.get("exit_batch_gap_min_sec") is not None:
+        try:
+            if int(cfg["exit_batch_gap_min_sec"]) < 0:
+                problems.append("exit_batch_gap_min_sec must be >= 0")
+        except (TypeError, ValueError):
+            problems.append(f"exit_batch_gap_min_sec={cfg.get('exit_batch_gap_min_sec')!r} is not an integer")
     if not (cfg.get("new_position_price_low", 0) < cfg.get("new_position_price_high", 0)):
         problems.append("new-position price band inverted")
     for key in ("fills_checkpoint_1", "wind_down_start", "last_entry_cutoff"):

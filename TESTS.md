@@ -5,10 +5,14 @@
 **v0.4 修补验证：2026-12-27 04:26–04:35 UTC（12:26–12:35 CST）**。
 **v0.5 更新验证：2026-12-27 06:42–06:44 UTC（14:42–14:44 CST）**。
 **v0.6 更新验证：2026-12-27 06:45–06:50 UTC（14:45–14:50 CST）**。
+**v0.8 更新验证：2026-12-27 08:20–08:35 UTC（16:20–16:35 CST），见 §8**。
 本地 Python 3.12.3（目标 3.13，代码只用 stdlib、无 3.13 专属语法）。
 **全部 dry-run，不下真实订单，未用真实 API key 下单测试。**
 唯一联网检查是 Polymarket gamma 公开 API 只读 GET（免 key）与 CLOB
 `/price` 只读 GET（免 key，`token_id=` 参数，见 §3）。
+**v0.8 的新增测试在仓库外**（`../tests/test_run_live.py`，包装器层测试；
+bot.py 与 repo/config.json 一行不改，commit8 保持 b8f704fe，所以不进 repo/tests）。
+**v1.0 更新验证：2026-12-27 09:00–09:10 UTC（17:00–17:10 CST），见 §9**。
 
 ## 1. 三种运行模式
 
@@ -209,3 +213,146 @@
    的 URL 与 docstring、strategy §4.1，并加 URL 断言单测。
 6. **`basis_violations` 没有任何写入路径（v0.4，缺口）**：见 §7 第 3 条——
    已接线（`place_order` → `record_basis`），连续 2 笔超阈值当时停新开仓。
+
+## 8. v0.8 更新验证（2026-12-27 08:20–08:35 UTC / 16:20–16:35 CST）
+
+v0.8 改的全部是仓库外的东西：strategy.md（文档）、live-config-v0.8.json
+（新配置文件）、run_live.py（包装器）、`../tests/test_run_live.py`
+（包装器测试）；**bot.py 与 repo/config.json 一行没动**，git 上这两个文件
+与 b8f704fe 提交时一致（见 §8.4 的校验）。
+
+### 8.1 单元测试
+
+| 套件 | 命令 | 结果 |
+|---|---|---|
+| 机器人（旧） | `python3 -m unittest discover -s repo/tests` | **69/69 通过**，0 失败（v0.6 的 69 个全部仍过） |
+| 包装器（新） | `python3 -m unittest discover -s tests` | **19/19 通过**，0 失败 |
+| 合计 | | **88/88 通过** |
+
+包装器 19 个测试的覆盖（`../tests/test_run_live.py`）：
+
+| 类别 | 数量 | 内容 |
+|---|---|---|
+| 分档阈值 | 4 | 档位边界（0.60→0.05、0.6999→0.05、0.70→0.04、0.7999→0.04、0.80→0.03、0.90→0.03）、档外返回 None、每档阈值大于成本下限（0.05>0.0483、0.04>0.0371、0.03>0.0263）、`validate_live_config` 接受 v0.8、拒绝低于成本下限的档（0.04 < 0.0483 报错）、拒绝不连续档、拒绝止损高档不严于基准档 |
+| 分档入场门控 | 7 | 门控单元：d=0.02（过 0.012、不够 0.05 档）拒单且 stub 未调用；d=0.06×2 放行；平仓 kind 不拦；同一腿已有未解决开仓单时拦第二笔、该单 filled 后放行；dry-run 集成：0.65 腿 d∈(0.012,0.05) 两轮不开仓且 tag_seq 不变；0.65 腿 d>0.05 两轮后开仓 fills=1；跨档同 cycle：0.65 腿 d~0.03 不开、0.85 腿 d~0.033 开（fills=1，只开 0.85 腿）；出场不分档：持仓腿 d≈−0.016 两轮后信号反转平仓 |
+| 分档止损 | 3 | 0.85 腿 −6% 触发、−4% 不触发、0.80 腿 −6% 触发（边界含入）；0.65 腿 −6% 不触发、−9% 触发、祖父腿 0.294 腿 −8.2% 触发（−8% 档）；pending guard 跨 kind：已有未解决 overlay-take-half 单时价格止损不重复下单，取消后放行 |
+| 乐观档算术 | 2 | §1.1 精确公式重算：6 天 +0.0375% + 2 天 flat → MPPM +0.1026 ≈ +0.10；6×0.015×0.025 = +0.225%、每天 +0.0375%；strategy.md 含 +0.225%/+0.0375%，旧算式“约 +0.18%”已不在 |
+| 幂等 / 故障注入 | 3 | 见 §8.2 |
+
+### 8.2 幂等保护与 dry-run 故障注入验证
+
+注入方法：FakeVenue（只实现 reconcile 用的 GET），不联网、不下单。
+三项注入全部在 `../tests/test_run_live.py::TestIdempotencyFaultInjection`：
+
+| 注入 | 过程 | 结果 |
+|---|---|---|
+| POST 响应丢失（幽灵单） | tag_seq=102，orders_today 只有 tag 100（filled），tag 101 被消耗但无记录；venue 按 tag 查到 tag 101 已 filled | 对账找回幽灵单 1 次：fills 10→11、basis_log +1、幽灵记录追加（kind ghost-recovered）；第二遍对账 ghosts_found=0，fills 仍 11、basis_log 仍 1 |
+| 重复跑两次对账 | 同一 accepted 记录（venue 已 filled），reconcile 连跑两次 | 第一次 fills 10→11、basis_log 1 条；第二次 fills 仍 11、basis_log 仍 1、tag_seq 不变；第二次 filled 计数 0 |
+| 重试下单 | tag 计数器连续取号 + dry-run 下两单 | tag 严格单调递增、两单 tag 不同且序号连续（n、n+1），tag_seq 等于最后一个 n；被拒/失败的单不回收 tag，重试永远是新 tag |
+
+结论：**三项注入下 fills_count、basis_log、tag_seq 均无重复**。机制见
+strategy.md §10.1 (vi)：补记只对 accepted/unknown 记录执行且补记后立即改状态；
+tag 先落盘后发单、永不回收；overlay pending guard 按腿拦任何 kind 的未解决单；
+入场门控拦同一腿未解决的开仓单。已知残余窗口（strategy.md §10.1 (vi) 末段）：
+幽灵单未找回且对账当轮又限流时，同一腿可能多下一笔 resting 买单（仓位约 3%，
+仍在上限内），不是已消除。
+
+### 8.3 其他验证（v0.8 全套重跑）
+
+| 检查 | 命令 / 方法 | 结果 |
+|---|---|---|
+| `--check-config`（仓库内配置） | `python3 repo/bot.py --check-config` | **CONFIG OK，rc=0** |
+| `--check-config`（live v0.8 配置） | `python3 repo/bot.py --check-config --config live-config-v0.8.json` | **CONFIG OK，rc=0**（signal_threshold 0.012 在 [0.001, 0.05] 内，2×batch=target 关系保持） |
+| 包装器配置校验 | `validate_live_config(live-config-v0.8.json)` | **0 问题**；坏档（0.04 < 成本下限 0.0483）被拒 |
+| bot dry-run | `python3 repo/bot.py --dry-run` | **rc=0**，首轮 3 腿读数落盘、历史不足不交易（fills=0） |
+| run_live dry-run ×2 | `python3 run_live.py --config live-config-v0.8.json --dry-run`（连跑 2 轮） | **两轮 rc=0**；live state.json 哈希不变（scratch state 隔离，见 §8.4） |
+| strategy 三份同步 | `cmp strategy.md strategy-draft.md`、`cmp strategy.md repo/strategy.md` | **全等**（1110 行） |
+| config.json 合法 | `python3 -m json.tool repo/config.json`、`live-config-v0.8.json` | **均合法**；v0.8 = v0.7 + 3 个新键（diff 验证） |
+| 密钥扫描 | grep 密钥值 / 认领码 | **干净**：repo 内无密钥值、无认领码（见 §8.4） |
+| bot.py / config.json 未动 | `git diff --stat`（repo 内） | 只有 strategy.md / README.md / TESTS.md 有改动（见 §8.4） |
+
+### 8.4 未改动证明与状态
+
+- `git -C repo status --short`（v0.8 交付时）：bot.py 与 repo/config.json
+  不在改动列表里；改动只有 strategy.md、README.md（v0.8 模板草稿，未 commit）、
+  TESTS.md。
+- live state.json 哈希：run_live dry-run 前后一致（scratch
+  `state.json.dryrun` 隔离，live state 未被触碰）。
+- 本次验证**没有产生任何实盘订单**：全部 dry-run / FakeVenue 模拟；
+  没有部署 cron，没有跑 live。
+
+## 9. v1.0 更新验证（2026-12-27 09:00–09:10 UTC / 17:00–17:10 CST）
+
+v1.0 改的是入场 + 出场双分批：bot.py（每腿 5 批建仓 + 5 批出场，`entry_progress` /
+`exit_progress` 落盘，熔断全平跳过分批）与 run_live.py（overlay 出场分批、
+祖父腿定时出场、pending guard 覆盖出场批）都改了；repo/config.json 一行没动，
+commit8 仍是 b8f704fe（未 commit）；live 配置升到 `../live-config-v1.0.json`
+（= v0.8 + 6 个新键，diff 验证：只新增，无修改、无删除）。
+
+### 9.1 单元测试
+
+| 套件 | 命令 | 结果 |
+|---|---|---|
+| 机器人（旧+新） | `python3 -m unittest discover -s repo/tests` | **78/78 通过**，0 失败（v0.6–v0.8 的 69 个全部仍过；v1.0 新增 9 个） |
+| 包装器（旧+新） | `python3 -m unittest discover -s tests` | **27/27 通过**，0 失败（v0.8 的 19 个全部仍过；v1.0 新增 8 个） |
+| 合计 | | **105/105 通过** |
+
+机器人 9 个新测试的覆盖（`repo/tests/test_bot.py::TestBatchingV10`）：
+
+| 内容 | 断言 |
+|---|---|
+| 入场 5 批 | 5 轮 dry-run 后 fills=5，kind 为 open-batch1–5，每批约 600/mid（~1150 张），5 批合计 = 腿仓位，tag 严格单调递增；第 6 轮不再加批 |
+| 入场间隔 | batch_gap 1800 秒时第 2 轮不加批；把 last_batch_ts 拨回 1801 秒前才出 batch2 |
+| 祖父腿不续批 | 无 mirror、无 entry_progress 的 venue 腿按“已建满”计（5/5），不加仓 |
+| 出场 5 批 | 信号反转后 5 轮出完，kind 为 signal-reversal-exit-batch1–5，每批 200/1000 张，tag 严格单调递增，出完 exit_progress 清空 |
+| 出场锁定 | 第 1 批出完后把价格序列改成上涨（d 转正），第 2 批照出不中止，无买入单 |
+| 出场间隔 | `_close_leg_batched` 直测：间隔内第 2 次调用 0 单、进度不消耗；拨回 1801 秒后批 2–5 跑完，第 5 批 finished=True |
+| 被拒单不回收 tag | 真实 place_order 路径 mock HTTP 400：被拒单 tag 被消耗、fills 不计；重试是新 tag（n+1），无重用 |
+| 熔断跳过分批 | 日亏 −2.1% 且已有 2/5 批出场进度时，一单全平（kind `circuit`，1000 张），exit_progress 作废 |
+| 配置校验 | v1.0 配置（5×0.006=0.03）通过；0.007（5×0.007≠0.03）被拒；exit_batches=11 被拒；无分批键的旧配置仍通过 |
+
+包装器 8 个新测试的覆盖（`../tests/test_run_live.py::TestExitBatchingV10`）：
+
+| 内容 | 断言 |
+|---|---|
+| overlay 价格止损 5 批 | dry-run 5 次调用，kind 为 overlay-price-stop-exit-batch1–5，每批 20/100 张，合计 100，进度清空 |
+| overlay 出场间隔 | gap 1800 秒时第 2 次调用 0 动作；拨回 1801 秒后出 batch2 |
+| pending guard 覆盖出场批 | batch1 未解决（accepted）时 batch2 被拦；filled 后放行 |
+| 祖父腿定时出场 5 批 | Lisnard 腿（681.43 张，mid 0.293 无止损/无 stale）开始时间设过去后，5 批 kind 为 overlay-grandfathered-exit-exit-batch1–5，合计 681.43 张 |
+| 祖父腿开始前不出场 | Satoshi 腿开始时间 2026-12-31 未到时 overlay 0 动作 |
+| 门控放行出场批 | d 远低于各档时 signal-reversal-exit-batch3 与 overlay-price-stop-exit-batch1 都通过门控 |
+| 门控下出场 5 批（集成） | 持仓腿 d≈−0.016，6 轮 gated cycle 后出完 5 批，fills=5，tag 严格单调递增、无重用 |
+| 配置校验 | v1.0 通过；坏批分数（0.007）、exit_batches=0、坏开始时间均被拒；v0.8 配置（无分批键）仍通过 |
+
+### 9.2 其他验证（v1.0 全套重跑）
+
+| 检查 | 命令 / 方法 | 结果 |
+|---|---|---|
+| `--check-config`（仓库内配置） | `python3 repo/bot.py --check-config` | **CONFIG OK，rc=0** |
+| `--check-config`（live v1.0 配置） | `python3 repo/bot.py --check-config --config live-config-v1.0.json` | **CONFIG OK，rc=0**（5×0.006=0.03，2×0.015=0.03  legacy 关系保持） |
+| `--check-config`（live v0.8 配置，回退） | `python3 repo/bot.py --check-config --config live-config-v0.8.json` | **CONFIG OK，rc=0**（无分批键时走旧默认值） |
+| 包装器配置校验 | `validate_live_config(live-config-v1.0.json)` | **0 问题**；坏批分数/坏批数/坏开始时间均被拒（单测覆盖） |
+| bot dry-run | `python3 repo/bot.py --dry-run --state /tmp/v10-dry/state.json` | **rc=0**，首轮 3 腿读数落盘、历史不足不交易（fills=0）；**用 --state scratch，不碰 live state**（见 §9.3 教训） |
+| run_live dry-run ×2 | `python3 run_live.py --config live-config-v1.0.json --dry-run`（连跑 2 轮） | **两轮 rc=0**；live state.json 哈希在两轮前后不变（c95ce385…，见 §9.3） |
+| strategy 三份同步 | `cmp strategy.md strategy-draft.md`、`cmp strategy.md repo/strategy.md` | **全等**（1310 行） |
+| config.json 合法 | `python3 -m json.tool repo/config.json`、`live-config-v1.0.json` | **均合法**；v1.0 = v0.8 + 6 个新键（diff 验证） |
+| bot.py / config.json 未动证明 | `git -C repo diff --stat` + `cmp repo/config.json HEAD:config.json` | **config.json 与 HEAD 一致**；bot.py 有改动（v1.0 分批逻辑，见 §9.1）；commit8.txt 仍是 b8f704fe，未 commit |
+| 密钥扫描 | grep 密钥值 / 认领码（repo/ 内） | **干净**：无密钥值、无认领码；唯一命中是 README 里原有的推荐码（v0.8 已有）与变量名 |
+
+### 9.3 live state.json 哈希事件（诚实记录）
+
+v1.0 验证中途，`python3 repo/bot.py --dry-run`（不带 `--state`）跑了一轮，
+直接写了 live `state/state.json`：DEMO 腿读数从 5 行变 6 行、`last_cycle_ts`
+变 09:04:43Z，哈希从 v0.8 记录的 65439122… 变掉。**这是验证流程的失误，
+不是代码 bug**：bot.py 的 `--dry-run` 本来就会落盘 state（v0.8 验证时
+DEMO 读数就是这么进 live state 的，1–5 行全是历次 dry-run 留下的），
+只是这次没人先给它指 scratch。已手术回滚：删掉第 6 行读数、
+`last_cycle_ts` 拨回 08:22:24Z（上一轮的整秒值，可考）、`quote_ts` 拨回
+第 5 行读数时刻；回滚后 live 交易数据完整（orders_today 11 笔、
+fills_count 10、tag_seq 1798355133、basis_log 10 条）。
+回滚后哈希是 c95ce385…，与 65439122… 仍不同——差在 `quote_ts` 三个
+微秒级时间戳上，那是 08:22 那轮 `time.time()` 的瞬时值，任何地方都没存备份
+（`/tmp/state_before.txt` 只有哈希值本身），无法精确复原。
+**教训（已执行）**：此后一切 `bot.py --dry-run` 必须带 `--state` 指 scratch
+（本次验证的重跑已照此执行，rc=0）；run_live.py 的 dry-run 本来就用
+scratch 隔离，本次两轮前后 live 哈希不变已验证。
